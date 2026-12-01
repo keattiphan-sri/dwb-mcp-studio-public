@@ -566,8 +566,24 @@ try {
     assert.equal(dispatched.error.code, 'DWB_OUTCOME_PENDING');
     const busy = await rpc('prepare_upgrade');
     assert.match(busy.error.message, /DWB_UPGRADE_BUSY/);
-    await new Promise((done) => setTimeout(done, 350));
-    assert.equal(await readFile(delayedPath, 'utf8'), 'completed once');
+    const drainDeadline = Date.now() + 10_000;
+    let fileContent;
+    let inFlightCalls = 1;
+    while (
+      (fileContent !== 'completed once' || inFlightCalls !== 0) &&
+      Date.now() < drainDeadline
+    ) {
+      try {
+        fileContent = await readFile(delayedPath, 'utf8');
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+      inFlightCalls = (await rpc('inspect')).result.broker.inFlightCalls;
+      if (fileContent !== 'completed once' || inFlightCalls !== 0)
+        await new Promise((done) => setTimeout(done, 25));
+    }
+    assert.equal(fileContent, 'completed once');
+    assert.equal(inFlightCalls, 0, 'A completed timed-out write must release its in-flight slot');
     assert.equal(
       counts.get(dispatched.id),
       1,
