@@ -9,6 +9,7 @@ import {
   type BrokerLogicalContext,
   type BrokerRequest,
   type BrokerResponse,
+  validateOperationId,
 } from './broker-protocol.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -283,6 +284,7 @@ export class BrokerClient {
     args: Record<string, unknown>,
     context?: BrokerLogicalContext | null,
     signal?: AbortSignal,
+    operationId?: string,
   ): Promise<any> {
     return this.request(
       'call_tool',
@@ -290,6 +292,7 @@ export class BrokerClient {
         name,
         arguments: args,
         ...(context ? { context } : {}),
+        ...(operationId ? { operationId: validateOperationId(operationId) } : {}),
       },
       120_000,
       signal,

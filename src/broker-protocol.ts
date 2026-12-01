@@ -5,6 +5,19 @@ import { resolve } from 'node:path';
 
 export const BROKER_PROTOCOL_VERSION = 1;
 
+export function validateOperationId(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== 'string' ||
+    value.trim() !== value ||
+    !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value)
+  )
+    throw new Error(
+      'DWB_INVALID_OPERATION_ID: operation IDs must be 1-128 letters, digits, dots, underscores, colons, or hyphens.',
+    );
+  return value;
+}
+
 export function brokerEndpoint(): string {
   if (process.env.DWB_BROKER_PIPE) return process.env.DWB_BROKER_PIPE;
   const directory = dataDir();

@@ -4,7 +4,12 @@ import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js';
-import type { BrokerLogicalContext } from './broker-protocol.js';
+import { validateOperationId, type BrokerLogicalContext } from './broker-protocol.js';
+import {
+  OperationLedger,
+  operationFingerprint,
+  suppressedOperationResult,
+} from './operation-ledger.js';
 import { loadBrokerState, saveBrokerState, type PersistedSession } from './broker-state.js';
 import { EventLog } from './event-log.js';
 import {
@@ -84,6 +89,7 @@ export class SessionRegistry {
     private readonly workspaceStore?: WorkspaceStore,
     private readonly createWorker = (log: EventLog, context: WorkerContext) =>
       new WorkerSupervisor(log, context),
+    private readonly operationLedger?: OperationLedger,
   ) {}
 
   get status() {
@@ -941,8 +947,10 @@ export class SessionRegistry {
     requestId: string,
     params: CallToolRequest['params'],
     lifetime = new RequestLifetime(),
+    rawOperationId?: string,
   ) {
     lifetime.check();
+    const operationId = validateOperationId(rawOperationId);
     const session = this.require(id);
     if (session.changingWorkspace)
       throw new Error('Workspace is changing; retry when binding finishes');
@@ -950,6 +958,8 @@ export class SessionRegistry {
     session.lastActivityAt = new Date().toISOString();
     session.inFlight += 1;
     let lease: Awaited<ReturnType<LockManager['acquire']>> | null = null;
+    let operationFingerprintValue: string | null = null;
+    let operationClaimed = false;
     let queueMs = 0;
     try {
       const args = (params.arguments ?? {}) as Record<string, unknown>;
@@ -974,6 +984,36 @@ export class SessionRegistry {
         });
         return { content: [{ type: 'text', text: gate.message }], isError: true };
       }
+      if (operationId && plan.kind !== 'read') {
+        if (!this.operationLedger)
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'DWB_OPERATION_LEDGER_UNAVAILABLE: this broker cannot safely accept a retryable mutation.',
+              },
+            ],
+            isError: true,
+          };
+        operationFingerprintValue = operationFingerprint({
+          tool: params.name,
+          arguments: args,
+          resources: [...plan.locks].sort(),
+        });
+        const claim = this.operationLedger.claim(operationId, operationFingerprintValue);
+        if (claim.disposition !== 'claimed') {
+          await this.log.write({
+            type: 'operation_duplicate_suppressed',
+            sessionId: id,
+            tool: params.name,
+            ok: false,
+            workspaceKey: session.workspaceKey,
+            details: { operationId, disposition: claim.disposition },
+          });
+          return suppressedOperationResult(operationId, claim);
+        }
+        operationClaimed = true;
+      }
       const allocation = await lifetime.wait(this.ensureWorker(session));
       queueMs = allocation.queueMs;
       const mode = plan.kind === 'read' ? 'read' : 'write';
@@ -989,8 +1029,13 @@ export class SessionRegistry {
         kind: plan.kind,
         paths: mutationPaths,
       });
-      if (currentGate && !currentGate.allowed)
+      if (currentGate && !currentGate.allowed) {
+        if (operationClaimed && this.operationLedger && operationFingerprintValue && operationId) {
+          this.operationLedger.abandonBeforeDispatch(operationId, operationFingerprintValue);
+          operationClaimed = false;
+        }
         return { content: [{ type: 'text', text: currentGate.message }], isError: true };
+      }
       if (plan.mutate.length) await this.assertFresh(session, plan.mutate);
       lifetime.begin();
       const result = await allocation.worker.callTool(params, {
@@ -998,6 +1043,10 @@ export class SessionRegistry {
         queueMs,
         lockWaitMs: lease.waitMs,
       });
+      if (operationClaimed && this.operationLedger && operationFingerprintValue && operationId) {
+        this.operationLedger.complete(operationId, operationFingerprintValue, result);
+        operationClaimed = false;
+      }
       if (!(result as any)?.isError) {
         await this.refreshObservations(session, [...plan.observe, ...plan.mutate]);
       }
@@ -1011,6 +1060,19 @@ export class SessionRegistry {
       }
       return result;
     } catch (error) {
+      if (operationClaimed && this.operationLedger && operationFingerprintValue && operationId) {
+        try {
+          if (lifetime.started)
+            this.operationLedger.markUnknown(operationId, operationFingerprintValue);
+          else this.operationLedger.abandonBeforeDispatch(operationId, operationFingerprintValue);
+          operationClaimed = false;
+        } catch (ledgerError) {
+          error = new AggregateError(
+            [error, ledgerError],
+            'DWB operation outcome could not be recorded; inspect before retrying.',
+          );
+        }
+      }
       if (error instanceof StaleFileConflictError) {
         this.locks.markConflict();
         const result = this.conflictResult(error);

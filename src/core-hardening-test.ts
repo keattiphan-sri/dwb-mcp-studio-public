@@ -13,6 +13,7 @@ import { CoreStore } from './core-store.js';
 import { WorkspaceStore, pathWithin } from './workspace-store.js';
 import { RequestLifetime } from './request-lifetime.js';
 import { EventLog } from './event-log.js';
+import { OperationLedger } from './operation-ledger.js';
 import type { WorkerSupervisor } from './worker-supervisor.js';
 
 const root = await mkdtemp(join(tmpdir(), 'dwb-hardening-'));
@@ -25,37 +26,122 @@ const a = join(root, 'alpha');
 const b = join(root, 'beta');
 await Promise.all([mkdir(a), mkdir(b)]);
 
-function fixture() {
+function fixture(operationLedger?: OperationLedger, workspaceStore?: WorkspaceStore) {
   const workers: any[] = [];
   const log = new EventLog();
   log.write = async () => {};
-  const registry = new SessionRegistry(log, undefined, () => {
-    const worker = {
-      status: { workerPid: workers.length + 1 },
-      active: false,
-      calls: 0,
-      restarts: 0,
-      async start() {},
-      async stop() {},
-      async listTools() {
-        return { tools: [] };
-      },
-      async hasActiveWork() {
-        return this.active;
-      },
-      async restart() {
-        this.restarts++;
-      },
-      async callTool() {
-        this.calls++;
-        return { content: [] };
-      },
-    };
-    workers.push(worker);
-    return worker as unknown as WorkerSupervisor;
-  });
+  const registry = new SessionRegistry(
+    log,
+    workspaceStore,
+    () => {
+      const worker = {
+        status: { workerPid: workers.length + 1 },
+        active: false,
+        calls: 0,
+        restarts: 0,
+        async start() {},
+        async stop() {},
+        async listTools() {
+          return { tools: [] };
+        },
+        async hasActiveWork() {
+          return this.active;
+        },
+        async restart() {
+          this.restarts++;
+        },
+        async callTool() {
+          this.calls++;
+          return { content: [] };
+        },
+      };
+      workers.push(worker);
+      return worker as unknown as WorkerSupervisor;
+    },
+    operationLedger,
+  );
   return { registry, workers };
 }
+
+test('SessionRegistry releases an operation claim when the rechecked mutation gate denies before dispatch', async () => {
+  const store = new CoreStore(join(root, 'operation-gate-registry.db'));
+  const ledger = new OperationLedger(store, 'registry-gate-test-owner');
+  const gates = [
+    { allowed: true, message: '' },
+    { allowed: false, message: 'policy changed while waiting' },
+    { allowed: true, message: '' },
+    { allowed: true, message: '' },
+  ];
+  const workspaceStore = {
+    current: () => null,
+    mutationGate: () => gates.shift() ?? { allowed: true, message: '' },
+  } as unknown as WorkspaceStore;
+  const { registry, workers } = fixture(ledger, workspaceStore);
+  try {
+    const sessionId = await registry.attach(a, process.pid);
+    const params = {
+      name: 'start_process',
+      arguments: { command: 'node -e "process.exit(0)"' },
+    } as any;
+    const first = await registry.callTool(
+      sessionId,
+      'request-gate-1',
+      params,
+      new RequestLifetime(),
+      'task:registry-gate-release-1',
+    );
+    assert.equal((first as any).isError, true);
+    assert.match((first as any).content[0].text, /policy changed while waiting/);
+    assert.equal(workers[0]?.calls ?? 0, 0);
+
+    const retry = await registry.callTool(
+      sessionId,
+      'request-gate-2',
+      params,
+      new RequestLifetime(),
+      'task:registry-gate-release-1',
+    );
+    assert.equal((retry as any).isError, undefined);
+    assert.equal(workers[0].calls, 1);
+  } finally {
+    await registry.shutdown();
+    store.close();
+  }
+});
+
+test('SessionRegistry does not dispatch a completed mutation twice for the same operation ID', async () => {
+  const store = new CoreStore(join(root, 'operation-registry.db'));
+  const ledger = new OperationLedger(store, 'registry-test-owner');
+  const { registry, workers } = fixture(ledger);
+  try {
+    const sessionId = await registry.attach(a, process.pid);
+    const params = {
+      name: 'start_process',
+      arguments: { command: 'node -e "process.exit(0)"' },
+    } as any;
+    const first = await registry.callTool(
+      sessionId,
+      'request-1',
+      params,
+      new RequestLifetime(),
+      'task:registry-write-1',
+    );
+    const duplicate = await registry.callTool(
+      sessionId,
+      'request-2',
+      params,
+      new RequestLifetime(),
+      'task:registry-write-1',
+    );
+    assert.equal((first as any).isError, undefined);
+    assert.equal(workers[0].calls, 1);
+    assert.equal((duplicate as any).isError, true);
+    assert.match((duplicate as any).content[0].text, /DWB_DUPLICATE_SUPPRESSED/);
+  } finally {
+    await registry.shutdown();
+    store.close();
+  }
+});
 
 test('Windows case variants and junction aliases share file identity and locks', async () => {
   const path = join(a, 'CaseFile.txt');

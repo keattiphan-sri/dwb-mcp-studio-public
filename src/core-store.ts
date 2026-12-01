@@ -3,7 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { runtimeDir } from './paths.js';
 
-// Only workspace bindings; no imported history, chat archive, or Work database.
+// Local workspace bindings and small mutation receipts; no chat history or Work database.
 export class CoreStore {
   readonly path: string;
   private readonly db: DatabaseSync;
@@ -41,6 +41,16 @@ export class CoreStore {
       CREATE TABLE IF NOT EXISTS companion_policy_events (
         id INTEGER PRIMARY KEY, ts TEXT NOT NULL, session_id TEXT NOT NULL,
         action TEXT NOT NULL, old_revision TEXT NOT NULL, new_revision TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS operation_receipts (
+        operation_id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('running','completed','unknown')),
+        owner_id TEXT NOT NULL,
+        claimed_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT,
+        result_sha256 TEXT,
+        result_is_error INTEGER CHECK(result_is_error IS NULL OR result_is_error IN (0,1)));
     `);
     // Earlier Mac previews inherited Windows' case-insensitive root index.
     // Preserve every row while allowing distinct roots on case-sensitive volumes.

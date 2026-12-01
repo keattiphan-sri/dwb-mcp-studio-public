@@ -3,6 +3,7 @@ import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server
 import { BrokerClient } from './broker-client.js';
 import { COMPANION_MIME } from './companion-panel.js';
 import { resolveLogicalRequestContext } from './request-context.js';
+import { validateOperationId } from './broker-protocol.js';
 import { readFileSync } from 'node:fs';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -40,6 +41,9 @@ async function createServer() {
       (request.params.arguments ?? {}) as Record<string, unknown>,
       contextOf(ctx),
       ctx.mcpReq.signal,
+      validateOperationId(
+        (request.params._meta as Record<string, unknown> | undefined)?.['dwb/operation-id'],
+      ),
     ),
   );
   server.setRequestHandler('resources/list', async (_request, ctx) =>
