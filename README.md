@@ -30,6 +30,10 @@ Setup เตรียมโปรแกรมจาก source ให้เอง
 
 ใช้ Setup เตรียมเครื่องและการเชื่อมต่อ ตั้งชื่อ workspace เพื่อเรียกใช้ในแชทถัดไป และดูสถานะ worker กับงานที่กำลังทำผ่าน Dashboard
 
+### Retry-safe mutations
+
+Clients that may retry a mutation after a lost response can send a stable unique `_meta["dwb/operation-id"]` on each retry. The broker persists a fingerprint and receipt in its existing local database, rejects the same ID with different input, and never redispatches an operation left running across broker restart. A completed duplicate returns a receipt digest; inspect the target to recover the original result. This protects only requests routed through the same DWB runtime database and does not fence direct or remote writers.
+
 ### DWB Companion Panel (Experimental)
 
 **DWB Project Launcher** ผ่าน ChatGPT Conversation Panel (MCP Apps + MCP Extensions, `thread` entrypoint) ให้เลือกและล็อก Workspace ต่อแชท, สร้างโปรเจกต์จาก Starter Templates ภายในโฟลเดอร์ที่อนุญาต, เพิ่ม Existing Project และเลือก Related Workspaces เป็น read-only references พร้อมส่ง Context ให้ ChatGPT โดยไม่ต้องพิมพ์ Path ซ้ำ ดู [คู่มือการใช้งาน](docs/COMPANION-PANEL-TH.md) ฟีเจอร์นี้รวมอยู่ใน release beta.16

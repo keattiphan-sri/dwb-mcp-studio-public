@@ -1,3 +1,10 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
+import { resolve } from 'node:path';
+import { runtimeDir } from './paths.js';
+
 type Mode = 'read' | 'write';
 type Waiter = { resolve: () => void; owner: string; mode: Mode; queuedAt: number };
 
@@ -17,7 +24,17 @@ export type LockLease = {
 
 export class LockManager {
   private readonly locks = new Map<string, LockState>();
+  private readonly sharedLocks = new Map<
+    string,
+    { db: DatabaseSync; owner: string; depth: number }
+  >();
+  private readonly sharedLockDirectory: string;
   private conflictsPrevented = 0;
+
+  constructor(sharedLockDirectory = resolve(runtimeDir(), 'resource-locks')) {
+    this.sharedLockDirectory = sharedLockDirectory;
+    mkdirSync(sharedLockDirectory, { recursive: true });
+  }
 
   get status() {
     let waiting = 0;
@@ -141,6 +158,89 @@ export class LockManager {
       this.locks.delete(key);
   }
 
+  private sharedLockPath(key: string): string {
+    const digest = createHash('sha256').update(key).digest('hex');
+    return resolve(this.sharedLockDirectory, `${digest}.sqlite`);
+  }
+
+  private async acquireSharedOne(
+    key: string,
+    owner: string,
+    signal?: AbortSignal,
+  ): Promise<number> {
+    const held = this.sharedLocks.get(key);
+    if (held) {
+      // The in-process lock has already established that only this owner can
+      // reenter a write lock (or this reader can reenter its read lock).
+      if (held.owner === owner) {
+        held.depth += 1;
+        return 0;
+      }
+    }
+
+    const queuedAt = performance.now();
+    while (true) {
+      signal?.throwIfAborted();
+      let db: DatabaseSync | undefined;
+      try {
+        db = new DatabaseSync(this.sharedLockPath(key));
+        // SQLite's process-shared write transaction is exclusive, so reads
+        // from other brokers serialize too; keep this fence fail-closed.
+        db.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE');
+        this.sharedLocks.set(key, { db, owner, depth: 1 });
+        return Math.round(performance.now() - queuedAt);
+      } catch (error) {
+        try {
+          db?.close();
+        } catch {
+          // A failed BEGIN has no transaction to retain.
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/database is locked|database is busy|SQLITE_BUSY/i.test(message)) throw error;
+        await delay(25, undefined, { signal });
+      }
+    }
+  }
+
+  private releaseSharedOne(key: string, owner: string): void {
+    const held = this.sharedLocks.get(key);
+    if (!held || held.owner !== owner) return;
+    held.depth -= 1;
+    if (held.depth > 0) return;
+    this.sharedLocks.delete(key);
+    let failure: unknown;
+    try {
+      held.db.exec('COMMIT');
+    } catch (error) {
+      failure = error;
+      try {
+        held.db.exec('ROLLBACK');
+      } catch {
+        // Closing the connection below still releases SQLite's OS lock.
+      }
+    } finally {
+      try {
+        held.db.close();
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure) throw failure;
+  }
+
+  private releaseShared(keys: string[], owner: string): void {
+    const failures: unknown[] = [];
+    for (const key of keys) {
+      try {
+        this.releaseSharedOne(key, owner);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length)
+      throw new AggregateError(failures, 'One or more shared resource locks failed to release');
+  }
+
   async acquire(
     keys: string[],
     owner: string,
@@ -149,22 +249,51 @@ export class LockManager {
   ): Promise<LockLease> {
     const ordered = [...new Set(keys.filter(Boolean))].sort();
     const acquired: string[] = [];
+    const sharedAcquired: string[] = [];
     let waitMs = 0;
     try {
       for (const key of ordered) {
         waitMs += await this.acquireOne(key, owner, mode, signal);
         acquired.push(key);
+        // A queued grant and cancellation can occur before this continuation.
+        // Record the acquired key first so rollback cannot leak the lock.
+        signal?.throwIfAborted();
+      }
+      for (const key of ordered) {
+        waitMs += await this.acquireSharedOne(key, owner, signal);
+        sharedAcquired.push(key);
       }
     } catch (error) {
-      for (const key of acquired.reverse()) this.releaseOne(key, owner, mode);
+      let cleanupError: unknown;
+      try {
+        this.releaseShared([...sharedAcquired].reverse(), owner);
+      } catch (failure) {
+        cleanupError = failure;
+      } finally {
+        for (const key of acquired.reverse()) this.releaseOne(key, owner, mode);
+      }
+      if (cleanupError)
+        throw new AggregateError(
+          [error, cleanupError],
+          'Resource lock acquisition failed and cleanup was incomplete',
+        );
       throw error;
     }
+    let released = false;
     return {
       keys: ordered,
       mode,
       waitMs,
       release: () => {
-        for (const key of [...ordered].reverse()) this.releaseOne(key, owner, mode);
+        // A lease is a single acquisition. Repeated or delayed release must
+        // never consume another acquisition, even when its owner is identical.
+        if (released) return;
+        released = true;
+        try {
+          this.releaseShared([...ordered].reverse(), owner);
+        } finally {
+          for (const key of [...ordered].reverse()) this.releaseOne(key, owner, mode);
+        }
       },
     };
   }

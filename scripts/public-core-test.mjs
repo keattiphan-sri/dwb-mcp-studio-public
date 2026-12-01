@@ -566,14 +566,36 @@ try {
     assert.equal(dispatched.error.code, 'DWB_OUTCOME_PENDING');
     const busy = await rpc('prepare_upgrade');
     assert.match(busy.error.message, /DWB_UPGRADE_BUSY/);
-    await new Promise((done) => setTimeout(done, 350));
-    assert.equal(await readFile(delayedPath, 'utf8'), 'completed once');
+    const drainDeadline = Date.now() + 10_000;
+    let fileContent;
+    let inFlightCalls = 1;
+    while (
+      (fileContent !== 'completed once' || inFlightCalls !== 0) &&
+      Date.now() < drainDeadline
+    ) {
+      try {
+        fileContent = await readFile(delayedPath, 'utf8');
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+      inFlightCalls = (await rpc('inspect')).result.broker.inFlightCalls;
+      if (fileContent !== 'completed once' || inFlightCalls !== 0)
+        await new Promise((done) => setTimeout(done, 25));
+    }
+    assert.ok(
+      Date.now() < drainDeadline,
+      'The delayed write and broker drain must complete within the test budget',
+    );
+    assert.equal(fileContent, 'completed once');
+    assert.equal(inFlightCalls, 0, 'A completed timed-out write must release its in-flight slot');
+    inFlightCalls = (await rpc('inspect')).result.broker.inFlightCalls;
+    assert.equal(inFlightCalls, 0, 'The broker must remain drained after a follow-up inspect');
+    await new Promise((done) => setImmediate(done));
     assert.equal(
       counts.get(dispatched.id),
       1,
       'A deadline must not produce a second reply after completion',
     );
-    assert.equal((await rpc('inspect')).result.broker.inFlightCalls, 0);
     const prepared = await rpc('prepare_upgrade');
     assert.equal(prepared.ok, true);
     assert.equal(prepared.result.shuttingDown, true);

@@ -145,6 +145,8 @@
     "src/lock-manager.ts",
     "src/logical-context-test.ts",
     "src/multi-session-test.ts",
+    "src/operation-ledger-test.ts",
+    "src/operation-ledger.ts",
     "src/paths.ts",
     "src/payload-guard-test.ts",
     "src/payload-guard.ts",

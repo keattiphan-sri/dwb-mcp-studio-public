@@ -10,6 +10,7 @@ import {
   type BrokerLogicalContext,
   type BrokerRequest,
   type BrokerResponse,
+  validateOperationId,
 } from './broker-protocol.js';
 import { brokerTools, textResult, NOT_A_CONTROL_TOOL } from './broker-tools.js';
 import { COMPANION_URI, COMPANION_MIME, makeCompanionSnapshot } from './companion-panel.js';
@@ -38,12 +39,18 @@ import {
   installRecommendedSkill,
 } from './skill-sources.js';
 import { PayloadGuard } from './payload-guard.js';
+import {
+  OperationLedger,
+  operationFingerprint,
+  suppressedOperationResult,
+} from './operation-ledger.js';
 
 const endpoint = brokerEndpoint();
 let unixLease: ReturnType<typeof acquireUnixBrokerLease>;
 const log = new EventLog();
 const skillPayloadGuard = new PayloadGuard(log);
 let coreDb: CoreStore;
+let operationLedger: OperationLedger;
 let workspaceStore: WorkspaceStore;
 let skillStore: SkillStore;
 let registry: SessionRegistry;
@@ -86,7 +93,11 @@ function errorResponse(id: string, error: unknown): BrokerResponse {
 function callParams(message: BrokerRequest) {
   const params = message.params ?? {};
   if (typeof params.name !== 'string') throw new Error('call_tool requires a tool name');
-  return { name: params.name, arguments: (params.arguments ?? {}) as Record<string, unknown> };
+  return {
+    name: params.name,
+    arguments: (params.arguments ?? {}) as Record<string, unknown>,
+    operationId: validateOperationId(params.operationId),
+  };
 }
 
 function skillPolicy(value: unknown): SkillPolicy {
@@ -718,8 +729,33 @@ async function handle(
     const params = callParams(message);
     lifetime.check();
     const isControl = brokerTools.some((tool) => tool.name === params.name);
-    if (isControl) lifetime.begin();
-    const controlled = await controlTool(ctx, sessionId, params.name, params.arguments, message.id);
+    let controlFingerprint: string | null = null;
+    let controlClaimed = false;
+    if (isControl && params.operationId) {
+      controlFingerprint = operationFingerprint({
+        tool: params.name,
+        arguments: params.arguments,
+      });
+      const claim = operationLedger.claim(params.operationId, controlFingerprint);
+      if (claim.disposition !== 'claimed')
+        return suppressedOperationResult(params.operationId, claim);
+      controlClaimed = true;
+    }
+    let controlled;
+    try {
+      if (isControl) lifetime.begin();
+      controlled = await controlTool(ctx, sessionId, params.name, params.arguments, message.id);
+      if (controlClaimed && controlFingerprint && params.operationId) {
+        operationLedger.complete(params.operationId, controlFingerprint, controlled);
+        controlClaimed = false;
+      }
+    } catch (error) {
+      if (controlClaimed && controlFingerprint && params.operationId) {
+        if (lifetime.started) operationLedger.markUnknown(params.operationId, controlFingerprint);
+        else operationLedger.abandonBeforeDispatch(params.operationId, controlFingerprint);
+      }
+      throw error;
+    }
     if (controlled !== NOT_A_CONTROL_TOOL) {
       if (params.name === 'skills') {
         return (
@@ -732,7 +768,13 @@ async function handle(
       }
       return controlled;
     }
-    return registry.callTool(sessionId, message.id, params, lifetime);
+    return registry.callTool(
+      sessionId,
+      message.id,
+      { name: params.name, arguments: params.arguments },
+      lifetime,
+      params.operationId,
+    );
   }
   if (message.method === 'list_resources') {
     const upstream = await registry.listResources(sessionId, lifetime);
@@ -945,9 +987,13 @@ async function main(): Promise<void> {
   // Claim the endpoint before opening SQLite: simultaneous cold starts must not
   // race journal/schema initialization or rewrite the live broker's state.
   coreDb = new CoreStore();
+  operationLedger = new OperationLedger(coreDb);
+  const interruptedOperations = operationLedger.recoverInterrupted();
+  if (interruptedOperations)
+    await log.write({ type: 'operation_receipts_recovered', details: { interruptedOperations } });
   workspaceStore = new WorkspaceStore(coreDb);
   skillStore = new SkillStore();
-  registry = new SessionRegistry(log, workspaceStore);
+  registry = new SessionRegistry(log, workspaceStore, undefined, operationLedger);
   await registry.restore();
   markReady();
   await log.write({
