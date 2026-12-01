@@ -7,6 +7,7 @@ import type { WorkerContext, WorkerSupervisor } from './worker-supervisor.js';
 
 const testRoot = resolve('logs', `workspace-binding-${randomUUID()}`);
 process.env.DWB_BROKER_STATE_PATH = resolve(testRoot, 'broker-state.json');
+process.env.DWB_RUNTIME_DIR = resolve(testRoot, 'runtime');
 process.env.DWB_WORKER_CAP = '4';
 const { CoreStore } = await import('./core-store.js');
 const { WorkspaceStore } = await import('./workspace-store.js');

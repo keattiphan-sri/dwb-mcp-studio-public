@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { mkdtemp, mkdir, writeFile, symlink, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +16,7 @@ import { EventLog } from './event-log.js';
 import type { WorkerSupervisor } from './worker-supervisor.js';
 
 const root = await mkdtemp(join(tmpdir(), 'dwb-hardening-'));
+process.env.DWB_RUNTIME_DIR = join(root, 'runtime');
 process.env.DWB_BROKER_STATE_PATH = join(root, 'state.json');
 process.env.DWB_WORKER_CAP = '1';
 const { SessionRegistry } = await import('./session-registry.js');
@@ -126,6 +130,90 @@ test('cancellation after queued grant releases every acquired key before dispatc
   abort.abort(new Error('cancelled after grant'));
   await cancelled;
   assert.equal(locks.status.activeKeys, 0);
+});
+
+test('independent broker processes serialize writes and OS releases a crashed holder', async () => {
+  const sharedLockDirectory = join(root, 'process-locks');
+  const lockManagerUrl = new URL('./lock-manager.ts', import.meta.url).href;
+  const startWorker = () => {
+    const script = [
+      `import { LockManager } from ${JSON.stringify(lockManagerUrl)};`,
+      `const locks = new LockManager(${JSON.stringify(sharedLockDirectory)});`,
+      "console.log('TRYING');",
+      "const lease = await locks.acquire(['repo:SolarMind'], 'independent-worker');",
+      'await new Promise((resolve) => {',
+      '  process.stdin.once("data", resolve);',
+      '  console.log(`LOCKED ${Date.now()}`);',
+      '});',
+      'process.stdin.pause();',
+      'lease.release();',
+    ].join('\n');
+    const child = spawn(
+      process.execPath,
+      ['--import', 'tsx', '--input-type=module', '-e', script],
+      {
+        cwd: process.cwd(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    );
+    const lines = createInterface({ input: child.stdout! });
+    const pendingLines: string[] = [];
+    const lineWaiters: ((line: string) => void)[] = [];
+    lines.on('line', (line) => {
+      const waiter = lineWaiters.shift();
+      if (waiter) waiter(line);
+      else pendingLines.push(line);
+    });
+    const nextLine = () =>
+      pendingLines.length
+        ? Promise.resolve(pendingLines.shift()!)
+        : new Promise<string>((resolve) => lineWaiters.push(resolve));
+    const ready = nextLine().then((line) => assert.equal(line, 'TRYING'));
+    const locked = nextLine().then((line) => {
+      assert.match(line, /^LOCKED \d+$/);
+      return Number(line.slice('LOCKED '.length));
+    });
+    child.once('error', (error) => {
+      for (const waiter of lineWaiters.splice(0)) waiter(`ERROR ${error.message}`);
+    });
+    return { child, lines, ready, locked, exited: once(child, 'exit') };
+  };
+
+  const first = startWorker();
+  await first.ready;
+  await first.locked;
+  const second = startWorker();
+  await second.ready;
+  const acquiredBeforeRelease = await Promise.race([
+    second.locked.then(() => true),
+    delay(150).then(() => false),
+  ]);
+  assert.equal(
+    acquiredBeforeRelease,
+    false,
+    'second process must wait while first holds the lease',
+  );
+  first.child.stdin!.write('release');
+  await second.locked;
+  second.child.stdin!.write('release');
+  for (const worker of [first, second]) {
+    const [exitCode] = await worker.exited;
+    assert.equal(exitCode, 0);
+    worker.lines.close();
+  }
+  const crashed = startWorker();
+  await crashed.ready;
+  await crashed.locked;
+  crashed.child.kill();
+  await crashed.exited;
+  crashed.lines.close();
+  const recovered = startWorker();
+  await recovered.ready;
+  await recovered.locked;
+  recovered.child.stdin!.write('release');
+  const [exitCode] = await recovered.exited;
+  assert.equal(exitCode, 0);
+  recovered.lines.close();
 });
 
 test('workspace boundary follows junctions and allows ordinary dot-prefixed children', async () => {

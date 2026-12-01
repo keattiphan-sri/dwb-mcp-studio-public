@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import type { WorkerSupervisor } from './worker-supervisor.js';
 
 process.env.DWB_BROKER_STATE_PATH = resolve('logs', `lifecycle-${randomUUID()}`, 'state.json');
+process.env.DWB_RUNTIME_DIR = resolve('logs', `lifecycle-${randomUUID()}`, 'runtime');
 process.env.DWB_WORKER_CAP = '1';
 process.env.DWB_IDLE_WORKER_MS = '250';
 const { SessionRegistry } = await import('./session-registry.js');
