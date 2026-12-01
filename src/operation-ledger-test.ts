@@ -51,6 +51,41 @@ test('same operation ID is claimed once and completed duplicates reuse its recei
   }
 });
 
+test('an operation claim can only be released or completed by its owner', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dwb-operation-owner-fence-'));
+  const path = join(root, 'workspaces.db');
+  const ownerStore = new CoreStore(path);
+  const otherStore = new CoreStore(path);
+  const owner = new OperationLedger(ownerStore, 'broker-owner');
+  const other = new OperationLedger(otherStore, 'broker-other');
+
+  try {
+    assert.deepEqual(owner.claim('task:owner-fence-0001', 'sha256:owner-write'), {
+      disposition: 'claimed',
+    });
+    assert.equal(other.claim('task:owner-fence-0001', 'sha256:owner-write').disposition, 'pending');
+
+    other.abandonBeforeDispatch('task:owner-fence-0001', 'sha256:owner-write');
+    assert.equal(other.claim('task:owner-fence-0001', 'sha256:owner-write').disposition, 'pending');
+    assert.throws(
+      () => other.complete('task:owner-fence-0001', 'sha256:owner-write', { isError: false }),
+      /DWB_OPERATION_CLAIM_LOST/,
+    );
+
+    const receipt = owner.complete('task:owner-fence-0001', 'sha256:owner-write', {
+      isError: false,
+      text: 'owner completed mutation',
+    });
+    const duplicate = other.claim('task:owner-fence-0001', 'sha256:owner-write');
+    assert.equal(duplicate.disposition, 'completed');
+    assert.equal(duplicate.receipt?.resultSha256, receipt.resultSha256);
+  } finally {
+    ownerStore.close();
+    otherStore.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('independent processes share one running claim and recover its completed receipt', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dwb-operation-processes-'));
   const path = join(root, 'workspaces.db');
@@ -171,3 +206,4 @@ test('a claim can be released only before dispatch', async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
