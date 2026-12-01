@@ -206,4 +206,3 @@ test('a claim can be released only before dispatch', async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
-
