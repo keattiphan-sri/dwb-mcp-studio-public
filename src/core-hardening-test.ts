@@ -74,6 +74,60 @@ test('Windows case variants and junction aliases share file identity and locks',
   assert.equal(locks.status.activeKeys, 0);
 });
 
+test('stale write lease release cannot revoke a newer same-owner lease', async () => {
+  const locks = new LockManager();
+  const old = await locks.acquire(['file:alpha'], 'owner');
+  old.release();
+  const current = await locks.acquire(['file:alpha'], 'owner');
+  try {
+    old.release();
+    assert.equal(locks.status.writers, 1);
+    const cancel = new AbortController();
+    const pending = assert.rejects(
+      locks.acquire(['file:alpha'], 'other', 'write', cancel.signal),
+      /cancelled/,
+    );
+    assert.equal(locks.status.waiting, 1);
+    cancel.abort(new Error('cancelled'));
+    await pending;
+  } finally {
+    current.release();
+  }
+  assert.equal(locks.status.activeKeys, 0);
+});
+
+test('duplicate release cannot consume a live reentrant read or write lease', async () => {
+  for (const mode of ['read', 'write'] as const) {
+    const locks = new LockManager();
+    const first = await locks.acquire(['alpha', 'beta'], 'owner', mode);
+    const current = await locks.acquire(['alpha', 'beta'], 'owner', mode);
+    try {
+      first.release();
+      first.release();
+      assert.equal(locks.status.activeKeys, 2);
+      assert.equal(mode === 'read' ? locks.status.readers : locks.status.writers, 2);
+    } finally {
+      current.release();
+    }
+    assert.equal(locks.status.activeKeys, 0);
+  }
+});
+
+test('cancellation after queued grant releases every acquired key before dispatch', async () => {
+  const locks = new LockManager();
+  const first = await locks.acquire(['beta'], 'first');
+  const abort = new AbortController();
+  const waiting = locks.acquire(['alpha', 'beta'], 'second', 'write', abort.signal);
+  // Wait for the first key to be acquired and the second key to be queued.
+  await Promise.resolve();
+  assert.equal(locks.status.waiting, 1);
+  const cancelled = assert.rejects(waiting, /cancelled after grant/);
+  first.release();
+  abort.abort(new Error('cancelled after grant'));
+  await cancelled;
+  assert.equal(locks.status.activeKeys, 0);
+});
+
 test('workspace boundary follows junctions and allows ordinary dot-prefixed children', async () => {
   await symlink(b, join(a, 'outside'), process.platform === 'win32' ? 'junction' : 'dir');
   assert.equal(pathWithin(a, join(a, 'outside', 'new', 'file.txt')), false);

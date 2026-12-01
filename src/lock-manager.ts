@@ -154,16 +154,24 @@ export class LockManager {
       for (const key of ordered) {
         waitMs += await this.acquireOne(key, owner, mode, signal);
         acquired.push(key);
+        // A queued grant and cancellation can occur before this continuation.
+        // Record the acquired key first so rollback cannot leak the lock.
+        signal?.throwIfAborted();
       }
     } catch (error) {
       for (const key of acquired.reverse()) this.releaseOne(key, owner, mode);
       throw error;
     }
+    let released = false;
     return {
       keys: ordered,
       mode,
       waitMs,
       release: () => {
+        // A lease is a single acquisition. Repeated or delayed release must
+        // never consume another acquisition, even when its owner is identical.
+        if (released) return;
+        released = true;
         for (const key of [...ordered].reverse()) this.releaseOne(key, owner, mode);
       },
     };
