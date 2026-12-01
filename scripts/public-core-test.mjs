@@ -582,7 +582,10 @@ try {
       if (fileContent !== 'completed once' || inFlightCalls !== 0)
         await new Promise((done) => setTimeout(done, 25));
     }
-    assert.ok(Date.now() < drainDeadline, 'The delayed write and broker drain must complete within the test budget');
+    assert.ok(
+      Date.now() < drainDeadline,
+      'The delayed write and broker drain must complete within the test budget',
+    );
     assert.equal(fileContent, 'completed once');
     assert.equal(inFlightCalls, 0, 'A completed timed-out write must release its in-flight slot');
     inFlightCalls = (await rpc('inspect')).result.broker.inFlightCalls;
